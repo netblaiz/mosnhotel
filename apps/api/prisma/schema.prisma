@@ -1,0 +1,713 @@
+// ============================================================================
+// Hospitality SaaS Platform — Core Schema
+// PostgreSQL via Prisma. All tenant-scoped tables carry tenantId and every
+// query in the service layer MUST filter by it (enforced by tenant middleware
+// + repository helpers — see src/middleware/tenant.middleware.ts).
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ----------------------------------------------------------------------------
+// Tenancy & subscription / module toggles
+// ----------------------------------------------------------------------------
+
+model Tenant {
+  id            String   @id @default(uuid())
+  name          String
+  slug          String   @unique
+  status        TenantStatus @default(ACTIVE)
+  plan          String   @default("starter") // starter | growth | enterprise — informs default module set
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  properties    Property[]
+  users         StaffUser[]
+  roles         Role[]
+  guests        Guest[]
+  modules       TenantModule[]
+  auditLogs     AuditLog[]
+  tags          Tag[]
+
+  @@map("tenants")
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+  TRIAL
+  CANCELLED
+}
+
+// Every optional module (POS, CRM, Channel Manager, Concierge, Revenue Mgmt,
+// Review Mgmt, Access Control hardware integration, Analytics) is represented
+// here. PMS (properties/rooms/reservations/guests/QR check-in) is core and
+// always enabled — it is not represented as a toggle.
+model TenantModule {
+  id         String     @id @default(uuid())
+  tenantId   String
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  moduleKey  ModuleKey
+  enabled    Boolean    @default(false)
+  enabledAt  DateTime?
+  disabledAt DateTime?
+  metadata   Json?      // e.g. per-module config, pricing tier, usage limits
+
+  @@unique([tenantId, moduleKey])
+  @@map("tenant_modules")
+}
+
+enum ModuleKey {
+  POS
+  CHANNEL_MANAGER
+  CRM
+  CONCIERGE
+  REVENUE_MANAGEMENT
+  REVIEW_MANAGEMENT
+  ACCESS_CONTROL_HARDWARE // integration with electronic door locks
+  ANALYTICS
+  GROUP_BOOKING
+  GUEST_NOTIFICATIONS_EMAIL // automatic booking-confirmation / portal-link emails
+  GUEST_NOTIFICATIONS_SMS   // same, via SMS — separate toggle since it's billed per message
+  PAYMENTS                  // record guest payments, track collected / pending / overdue
+  EXPENSES                  // operating expenses, feeding net income on the dashboard
+  MAINTENANCE               // room and facility maintenance requests
+}
+
+// ----------------------------------------------------------------------------
+// Properties, room types, rooms
+// ----------------------------------------------------------------------------
+
+model Property {
+  id           String   @id @default(uuid())
+  tenantId     String
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name         String
+  timezone     String   @default("UTC")
+  address      String?
+  city         String?
+  country      String?  // ISO 3166-1 alpha-2 — drives which hospitality/ID compliance rules apply
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  roomTypes    RoomType[]
+  rooms        Room[]
+  reservations Reservation[]
+  groupBookings GroupBooking[]
+  staffUsers   StaffUser[]
+  accessLogs   AccessLog[]
+  payments     Payment[]
+  expenses     Expense[]
+  maintenanceRequests MaintenanceRequest[]
+
+  @@map("properties")
+}
+
+model RoomType {
+  id          String   @id @default(uuid())
+  tenantId    String
+  propertyId  String
+  property    Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+  basePrice   Decimal  @db.Decimal(10, 2)
+  currency    String   @default("USD")
+  capacity    Int      @default(2)
+  createdAt   DateTime @default(now())
+
+  rooms        Room[]
+  reservations Reservation[]
+
+  @@map("room_types")
+}
+
+model Room {
+  id         String     @id @default(uuid())
+  tenantId   String
+  propertyId String
+  property   Property   @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  roomTypeId String
+  roomType   RoomType   @relation(fields: [roomTypeId], references: [id])
+  roomNumber String
+  floor      String?
+  status     RoomStatus @default(AVAILABLE)
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  reservations Reservation[]
+  maintenanceRequests MaintenanceRequest[]
+
+  @@unique([propertyId, roomNumber])
+  @@map("rooms")
+}
+
+enum RoomStatus {
+  AVAILABLE
+  OCCUPIED
+  MAINTENANCE
+  OUT_OF_ORDER
+  DIRTY
+}
+
+// ----------------------------------------------------------------------------
+// Guests (PII-sensitive — see encryption notes in docs/COMPLIANCE.md)
+// ----------------------------------------------------------------------------
+
+model Guest {
+  id                 String   @id @default(uuid())
+  tenantId           String
+  tenant             Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  firstName          String
+  lastName           String
+  email              String?
+  phone              String?
+  nationality        String?
+  dateOfBirthEnc     String?  // AES-256-GCM encrypted at application layer
+  idDocumentType     String?  // passport | national_id | drivers_license
+  idDocumentNumberEnc String? // AES-256-GCM encrypted at application layer — never stored plaintext
+  consentGivenAt     DateTime? // guest consented to data processing (GDPR-style)
+  marketingOptIn     Boolean  @default(false)
+  dataRetentionUntil DateTime? // scheduled purge date per retention policy
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  reservationGuests ReservationGuest[]
+  leadOfGroups      GroupBooking[]     @relation("GroupLeader")
+  qrTokens          QrToken[]
+  accessLogs        AccessLog[]
+  notes             GuestNote[]
+  tagAssignments    GuestTagAssignment[]
+  preferences       GuestPreference[]
+
+  @@index([tenantId, email])
+  @@map("guests")
+}
+
+// ----------------------------------------------------------------------------
+// CRM (optional module) — staff-authored notes, tags/segmentation, and
+// structured preferences layered on top of the core Guest record. Gated
+// behind ModuleKey.CRM; the underlying Guest data always exists regardless
+// of whether a tenant has this module enabled, but these enrichment tables
+// and their API routes are only reachable when it is.
+// ----------------------------------------------------------------------------
+
+model GuestNote {
+  id            String            @id @default(uuid())
+  tenantId      String
+  guestId       String
+  guest         Guest             @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  authorStaffId String?
+  authorStaff   StaffUser?        @relation(fields: [authorStaffId], references: [id])
+  category      GuestNoteCategory @default(GENERAL)
+  body          String
+  createdAt     DateTime          @default(now())
+
+  @@index([tenantId, guestId])
+  @@map("guest_notes")
+}
+
+enum GuestNoteCategory {
+  GENERAL
+  PREFERENCE
+  INCIDENT
+  COMPLIMENT
+}
+
+// Tenant-scoped labels for segmentation (VIP, Corporate, Loyalty-Gold, etc).
+model Tag {
+  id        String   @id @default(uuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name      String
+  color     String?  // optional hex, for UI badge display
+  createdAt DateTime @default(now())
+
+  assignments GuestTagAssignment[]
+
+  @@unique([tenantId, name])
+  @@map("tags")
+}
+
+model GuestTagAssignment {
+  id                String   @id @default(uuid())
+  tenantId          String
+  guestId           String
+  guest             Guest    @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  tagId             String
+  tag               Tag      @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  assignedByStaffId String?
+  assignedAt        DateTime @default(now())
+
+  @@unique([guestId, tagId])
+  @@map("guest_tag_assignments")
+}
+
+// Structured key/value preferences (pillowType, dietary, roomFloor, etc.) —
+// deliberately not a JSON blob, so preferences stay queryable/reportable
+// (e.g. "how many guests prefer feather-free pillows").
+model GuestPreference {
+  id               String   @id @default(uuid())
+  tenantId         String
+  guestId          String
+  guest            Guest    @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  key              String
+  value            String
+  updatedAt        DateTime @updatedAt
+  updatedByStaffId String?
+
+  @@unique([guestId, key])
+  @@map("guest_preferences")
+}
+
+// ----------------------------------------------------------------------------
+// Group bookings
+// ----------------------------------------------------------------------------
+
+model GroupBooking {
+  id           String   @id @default(uuid())
+  tenantId     String
+  propertyId   String
+  property     Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  groupName    String
+  leadGuestId  String?
+  leadGuest    Guest?   @relation("GroupLeader", fields: [leadGuestId], references: [id])
+  status       GroupBookingStatus @default(PENDING)
+  totalRooms   Int
+  notes        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  reservations Reservation[]
+
+  @@map("group_bookings")
+}
+
+enum GroupBookingStatus {
+  PENDING
+  CONFIRMED
+  PARTIALLY_CHECKED_IN
+  CHECKED_IN
+  CHECKED_OUT
+  CANCELLED
+}
+
+// ----------------------------------------------------------------------------
+// Reservations
+// ----------------------------------------------------------------------------
+
+model Reservation {
+  id             String   @id @default(uuid())
+  tenantId       String
+  propertyId     String
+  property       Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  groupBookingId String?
+  groupBooking   GroupBooking? @relation(fields: [groupBookingId], references: [id])
+  roomTypeId     String
+  roomType       RoomType @relation(fields: [roomTypeId], references: [id])
+  roomId         String?
+  room           Room?    @relation(fields: [roomId], references: [id])
+
+  checkInDate    DateTime
+  checkOutDate   DateTime
+  actualCheckInAt  DateTime?
+  actualCheckOutAt DateTime?
+
+  status         ReservationStatus @default(PENDING)
+  source         ReservationSource @default(DIRECT)
+  rateAmount     Decimal  @db.Decimal(10, 2)
+  currency       String   @default("USD")
+  adults         Int      @default(1)
+  children       Int      @default(0)
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  guests         ReservationGuest[]
+  qrTokens       QrToken[]
+  accessLogs     AccessLog[]
+  payments       Payment[]
+
+  @@index([tenantId, propertyId, status])
+  @@index([tenantId, checkInDate, checkOutDate])
+  @@map("reservations")
+}
+
+enum ReservationStatus {
+  PENDING
+  CONFIRMED
+  CHECKED_IN
+  CHECKED_OUT
+  CANCELLED
+  NO_SHOW
+}
+
+enum ReservationSource {
+  DIRECT
+  OTA
+  GROUP
+  WALK_IN
+}
+
+// Join table: a reservation (one room) can have multiple guests (companions).
+// Exactly one should be isPrimary per reservation for QR/check-in purposes.
+model ReservationGuest {
+  id            String      @id @default(uuid())
+  reservationId String
+  reservation   Reservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  guestId       String
+  guest         Guest       @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  isPrimary     Boolean     @default(false)
+
+  @@unique([reservationId, guestId])
+  @@map("reservation_guests")
+}
+
+// ----------------------------------------------------------------------------
+// QR tokens — the core security primitive behind the guest app selling point.
+// A QR is a signed, timestamped, single-use credential. See qr.service.ts for
+// the signing/verification logic; this table is the source of truth for
+// state (ACTIVE/USED/EXPIRED/REVOKED) and the audit trail root.
+// ----------------------------------------------------------------------------
+
+model QrToken {
+  id               String       @id @default(uuid())
+  tenantId         String
+  reservationId    String
+  reservation      Reservation  @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  guestId          String
+  guest            Guest        @relation(fields: [guestId], references: [id], onDelete: Cascade)
+
+  purpose          QrPurpose
+  nonce            String       @unique // random, embedded in signed payload — single-use guard
+  tokenHash        String       // SHA-256 of the full signed payload, for revocation lookups w/o storing raw
+  issuedAt         DateTime     @default(now())
+  expiresAt        DateTime     // short validity window — prevents stale/replayed QR reuse
+  usedAt           DateTime?
+  usedByStaffId    String?
+  usedByStaff      StaffUser?   @relation(fields: [usedByStaffId], references: [id])
+  status           QrTokenStatus @default(ACTIVE)
+  revokedReason    String?
+
+  accessLogs       AccessLog[]
+
+  @@index([tenantId, reservationId])
+  @@map("qr_tokens")
+}
+
+enum QrPurpose {
+  CHECK_IN
+  CHECK_OUT
+  ROOM_ACCESS
+  SECURITY_EXIT
+}
+
+enum QrTokenStatus {
+  ACTIVE
+  USED
+  EXPIRED
+  REVOKED
+}
+
+// ----------------------------------------------------------------------------
+// Access logs — immutable audit trail for every checkpoint scan (front desk,
+// room door, security exit at checkout). This is what security staff review
+// and what compliance audits pull from.
+// ----------------------------------------------------------------------------
+
+model AccessLog {
+  id             String        @id @default(uuid())
+  tenantId       String
+  propertyId     String
+  property       Property      @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  qrTokenId      String?
+  qrToken        QrToken?      @relation(fields: [qrTokenId], references: [id])
+  reservationId  String?
+  reservation    Reservation?  @relation(fields: [reservationId], references: [id])
+  guestId        String?
+  guest          Guest?        @relation(fields: [guestId], references: [id])
+
+  checkpointType CheckpointType
+  result         AccessResult
+  scannedByStaffId String?
+  scannedByStaff StaffUser?    @relation(fields: [scannedByStaffId], references: [id])
+  deviceId       String?
+  notes          String?
+  scannedAt      DateTime      @default(now())
+
+  @@index([tenantId, propertyId, scannedAt])
+  @@map("access_logs")
+}
+
+enum CheckpointType {
+  MAIN_ENTRANCE
+  ROOM_DOOR
+  SECURITY_EXIT
+  PARKING
+  FRONT_DESK
+}
+
+enum AccessResult {
+  GRANTED
+  DENIED_EXPIRED
+  DENIED_REUSED
+  DENIED_INVALID_SIGNATURE
+  DENIED_REVOKED
+  DENIED_WRONG_PURPOSE
+}
+
+// ----------------------------------------------------------------------------
+// Staff, RBAC
+// ----------------------------------------------------------------------------
+
+model StaffUser {
+  id                  String    @id @default(uuid())
+  tenantId            String
+  tenant              Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  propertyId          String?
+  property            Property? @relation(fields: [propertyId], references: [id])
+  email               String
+  passwordHash        String
+  roleId              String
+  role                Role      @relation(fields: [roleId], references: [id])
+  status              StaffUserStatus @default(ACTIVE)
+
+  mfaEnabled          Boolean   @default(false)
+  mfaSecretEnc        String?
+
+  failedLoginAttempts Int       @default(0)
+  lockedUntil         DateTime?
+  lastLoginAt         DateTime?
+  passwordChangedAt   DateTime  @default(now())
+
+  createdAt           DateTime  @default(now())
+  updatedAt            DateTime @updatedAt
+
+  refreshTokens       RefreshToken[]
+  qrTokensIssued      QrToken[]
+  accessLogsScanned   AccessLog[]
+  authoredGuestNotes  GuestNote[]
+
+  @@unique([tenantId, email])
+  @@map("staff_users")
+}
+
+enum StaffUserStatus {
+  ACTIVE
+  SUSPENDED
+  INVITED
+}
+
+model Role {
+  id          String   @id @default(uuid())
+  tenantId    String?  // null = system-defined default role, cloned per tenant on creation
+  tenant      Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name        String   // e.g. OWNER, MANAGER, FRONT_DESK, SECURITY, HOUSEKEEPING
+  description String?
+  isSystem    Boolean  @default(false)
+
+  permissions RolePermission[]
+  staffUsers  StaffUser[]
+
+  @@unique([tenantId, name])
+  @@map("roles")
+}
+
+model Permission {
+  id          String   @id @default(uuid())
+  key         String   @unique // e.g. "reservation:create", "qr:verify_checkout", "guest:read_pii"
+  description String?
+
+  roles       RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permissionId String
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+// ----------------------------------------------------------------------------
+// Refresh tokens — rotated, hashed at rest, revocable (OWASP ASVS session mgmt)
+// ----------------------------------------------------------------------------
+
+model RefreshToken {
+  id          String    @id @default(uuid())
+  userId      String
+  user        StaffUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash   String    @unique
+  issuedAt    DateTime  @default(now())
+  expiresAt   DateTime
+  revokedAt   DateTime?
+  replacedBy  String?
+  userAgent   String?
+  ipAddress   String?
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+// ----------------------------------------------------------------------------
+// Audit log — append-only, tenant-scoped, for every sensitive action
+// (OWASP A09: Security Logging & Monitoring Failures).
+// ----------------------------------------------------------------------------
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actorType   ActorType
+  actorId     String?
+  action      String   // e.g. "guest.pii.read", "reservation.checkin", "qr.verify"
+  entityType  String?
+  entityId    String?
+  ipAddress   String?
+  userAgent   String?
+  metadata    Json?
+  createdAt   DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, action])
+  @@map("audit_logs")
+}
+
+enum ActorType {
+  STAFF
+  GUEST
+  SYSTEM
+  API_KEY
+}
+
+// ----------------------------------------------------------------------------
+// Payments (optional module: PAYMENTS)
+//
+// A ledger of amounts owed and received against a reservation. It stores
+// amounts, method, status and an external reference ONLY — never card
+// numbers or any cardholder data (see docs/COMPLIANCE.md, PCI DSS). Taking
+// the actual card payment stays with Stripe/PayPal.
+//
+// "Overdue" is not stored: it is derived (status PENDING and dueDate in the
+// past), so it can never drift out of date.
+// ----------------------------------------------------------------------------
+
+model Payment {
+  id                String        @id @default(uuid())
+  tenantId          String
+  propertyId        String
+  property          Property      @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  reservationId     String
+  reservation       Reservation   @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  amount            Decimal       @db.Decimal(10, 2)
+  currency          String        @default("USD")
+  method            PaymentMethod @default(CARD)
+  status            PaymentStatus @default(PENDING)
+  dueDate           DateTime
+  paidAt            DateTime?
+  reference         String?       // processor reference or receipt number
+  note              String?
+  recordedByStaffId String?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  @@index([tenantId, propertyId, dueDate])
+  @@index([tenantId, status])
+  @@map("payments")
+}
+
+enum PaymentMethod {
+  CARD
+  CASH
+  BANK_TRANSFER
+  OTHER
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  VOID
+}
+
+// ----------------------------------------------------------------------------
+// Expenses (optional module: EXPENSES)
+// ----------------------------------------------------------------------------
+
+model Expense {
+  id                String          @id @default(uuid())
+  tenantId          String
+  propertyId        String
+  property          Property        @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  category          ExpenseCategory
+  description       String
+  amount            Decimal         @db.Decimal(10, 2)
+  currency          String          @default("USD")
+  incurredAt        DateTime
+  vendor            String?
+  recordedByStaffId String?
+  createdAt         DateTime        @default(now())
+
+  @@index([tenantId, propertyId, incurredAt])
+  @@map("expenses")
+}
+
+enum ExpenseCategory {
+  PAYROLL
+  UTILITIES
+  SUPPLIES
+  MAINTENANCE
+  MARKETING
+  OTHER
+}
+
+// ----------------------------------------------------------------------------
+// Maintenance requests (optional module: MAINTENANCE)
+// ----------------------------------------------------------------------------
+
+model MaintenanceRequest {
+  id                String              @id @default(uuid())
+  tenantId          String
+  propertyId        String
+  property          Property            @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  roomId            String?
+  room              Room?               @relation(fields: [roomId], references: [id], onDelete: SetNull)
+  title             String
+  description       String?
+  priority          MaintenancePriority @default(MEDIUM)
+  status            MaintenanceStatus   @default(OPEN)
+  assignedTo        String?             // free text: a person or a contractor
+  reportedByStaffId String?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  completedAt       DateTime?
+
+  @@index([tenantId, propertyId, status])
+  @@map("maintenance_requests")
+}
+
+// Declared lowest to highest, so ordering by priority descending puts
+// URGENT first (Postgres orders enums by declaration order).
+enum MaintenancePriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum MaintenanceStatus {
+  OPEN
+  ASSIGNED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}

@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/api.ts","./src/main.tsx","./src/useCountdown.ts","./src/vite-env.d.ts","./src/components/QrPanel.tsx","./src/components/StatusBadge.tsx","./src/components/TicketCard.tsx"],"version":"5.9.3"}

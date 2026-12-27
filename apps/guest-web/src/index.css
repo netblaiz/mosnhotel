@@ -1,0 +1,30 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  background: #14181c;
+  background-image: radial-gradient(circle at 50% 0%, #1c2126 0%, #14181c 60%);
+  min-height: 100vh;
+  color: #f2ead9;
+}
+
+/* Visible keyboard focus, kept even though we style buttons ourselves */
+:focus-visible {
+  outline: 2px solid #d3ab78;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
